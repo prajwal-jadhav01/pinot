@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.connector.flink.sink;
 
+import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
@@ -31,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.flink.api.connector.sink2.Sink;
 import org.apache.flink.api.connector.sink2.SinkWriter;
@@ -46,6 +48,7 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.ingestion.batch.BatchConfigProperties;
 import org.apache.pinot.spi.ingestion.segment.uploader.SegmentUploader;
 import org.apache.pinot.spi.ingestion.segment.writer.SegmentWriter;
+import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -195,6 +198,26 @@ public class PinotSink<T> implements Sink<T> {
     return batchConfigMaps.get(0).get(BatchConfigProperties.AUTH_TOKEN);
   }
 
+  /// Returns whether the table's batch config uses the TAR push mode (the default). Only in that mode is the local
+  /// segment tar no longer needed once the upload succeeds; the URI and METADATA push modes point the controller at it.
+  static boolean isTarPushMode(TableConfig tableConfig) {
+    Map<String, String> batchConfigMap =
+        tableConfig.getIngestionConfig().getBatchIngestionConfig().getBatchConfigMaps().get(0);
+    return BatchConfigProperties.SegmentPushType.TAR.name()
+        .equalsIgnoreCase(IngestionConfigUtils.getPushMode(batchConfigMap));
+  }
+
+  /// Uploads the segment tar and, when `deleteAfterUpload` is set, deletes the local tar once the upload succeeded.
+  /// The tar is kept when the upload fails, so it can be inspected.
+  static void uploadSegment(SegmentUploader segmentUploader, URI segmentTarURI, AuthProvider authProvider,
+      boolean deleteAfterUpload)
+      throws Exception {
+    segmentUploader.uploadSegment(segmentTarURI, authProvider);
+    if (deleteAfterUpload && !FileUtils.deleteQuietly(new File(segmentTarURI))) {
+      LOG.warn("Failed to delete uploaded segment tar: {}", segmentTarURI);
+    }
+  }
+
   @Override
   public SinkWriter<T> createWriter(WriterInitContext context)
       throws IOException {
@@ -209,6 +232,7 @@ public class PinotSink<T> implements Sink<T> {
     private final SegmentWriter _segmentWriter;
     private final SegmentUploader _segmentUploader;
     private final AuthProvider _authProvider;
+    private final boolean _deleteSegmentAfterUpload;
     private final ExecutorService _executor;
     private final List<Future<?>> _pendingUploads = new ArrayList<>();
     private long _segmentNumRecord;
@@ -229,6 +253,7 @@ public class PinotSink<T> implements Sink<T> {
         _segmentWriter = segmentWriter;
         _segmentUploader = segmentUploader;
         _authProvider = createAuthProvider(_tableConfig, _authToken);
+        _deleteSegmentAfterUpload = isTarPushMode(_tableConfig);
         LOG.info("Open Pinot sink with the table {}", _tableConfig.getTableName());
       } catch (Exception e) {
         shutdownExecutorNow();
@@ -312,7 +337,7 @@ public class PinotSink<T> implements Sink<T> {
       LOG.info("Pinot segment writer flushed with {} records to {}", recordsInSegment, segmentURI);
       _pendingUploads.add(_executor.submit(() -> {
         try {
-          _segmentUploader.uploadSegment(segmentURI, _authProvider);
+          uploadSegment(_segmentUploader, segmentURI, _authProvider, _deleteSegmentAfterUpload);
         } catch (Exception e) {
           throw new RuntimeException("Failed to upload Pinot segment", e);
         }
